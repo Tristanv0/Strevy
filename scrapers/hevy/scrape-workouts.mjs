@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { loginHevy } from './login.mjs';
-import { assertOwnWorkout, calendarMonthWindow, timestamp, workoutReport } from './workout-data.mjs';
+import { assertOwnWorkout, workoutHistoryWindow, timestamp } from './workout-data.mjs';
+import { hevyRefreshPlan, mergeHevyWorkouts } from './workout-sync.mjs';
 
 export function observeHevyData(page) {
   const state = { account: null, preferences: {}, workouts: new Map(), totalCount: null,
@@ -65,7 +66,7 @@ async function waitUntil(recorder, predicate, message, timeout = 45_000) {
   throw new Error(message);
 }
 
-export async function collectProfileWorkouts(page, recorder, { now = new Date(), timeZone = 'America/Toronto' } = {}) {
+export async function collectProfileWorkouts(page, recorder, { now = new Date(), timeZone = 'America/Toronto', refreshFrom } = {}) {
   const state = recorder.state;
   await waitUntil(recorder, () => !!state.account, 'Could not verify the signed-in Hevy account.');
   await page.goto('https://hevy.com/profile', { waitUntil: 'domcontentloaded' });
@@ -74,17 +75,18 @@ export async function collectProfileWorkouts(page, recorder, { now = new Date(),
   if (state.totalCount === 0) return [];
   await page.waitForSelector('a[href^="/workout/"], a[href^="https://hevy.com/workout/"]',
     { visible: true, timeout: 30_000 });
-  const period = calendarMonthWindow(now, timeZone);
-  const cutoff = Date.parse(period.start);
-  const end = Date.parse(period.end);
+  const period = workoutHistoryWindow(now, timeZone);
+  const cutoff = Date.parse(refreshFrom ?? period.start);
+  if (!Number.isFinite(cutoff) || cutoff < Date.parse(period.start) || cutoff > Date.parse(period.end)) {
+    throw new Error('Invalid Hevy refresh window; previous output was preserved.');
+  }
   let stalePages = 0;
   for (let step = 0; step < 500; step++) {
     await recorder.flush();
     const workouts = [...state.workouts.values()];
     for (const workout of workouts) assertOwnWorkout(workout, state.account);
     const oldest = workouts.length ? Math.min(...workouts.map(workout => timestamp(workout.start_time))) : Infinity;
-    const eligibleCount = workouts.filter(workout => timestamp(workout.start_time) <= end).length;
-    if (oldest < cutoff && eligibleCount >= 5
+    if (oldest < cutoff
       || state.totalCount !== null && workouts.length >= state.totalCount) return workouts;
     const count = workouts.length;
     const batches = state.historyBatches;
@@ -102,7 +104,7 @@ export async function collectProfileWorkouts(page, recorder, { now = new Date(),
       requestAnimationFrame(() => { target.scrollTop = target.scrollHeight; });
     });
     await waitUntil(recorder, () => state.historyBatches > batches,
-      'Hevy stopped loading history before the current month and latest five workouts were complete; previous output was preserved.');
+      'Hevy stopped loading history before the refresh window was complete; previous output was preserved.');
     if (state.workouts.size === count) stalePages++; else stalePages = 0;
     if (stalePages >= 3) throw new Error('Hevy history pagination did not advance.');
     await delay(500);
@@ -110,15 +112,27 @@ export async function collectProfileWorkouts(page, recorder, { now = new Date(),
   throw new Error('Hevy history exceeded the pagination limit; previous output was preserved.');
 }
 
-export async function scrapeHevyWorkouts(page, { email, password, now = new Date(), timeZone = 'America/Toronto' }) {
+export async function scrapeHevyWorkouts(page, {
+  email, password, now = new Date(), timeZone = 'America/Toronto', previousReport = null, fullRefresh = false,
+}) {
   await page.setCacheEnabled(false);
   // Observe before login so the first cached page and user identity are not missed.
   const recorder = observeHevyData(page);
   try {
     await loginHevy(page, { email, password });
     console.log('Hevy: login confirmed. Reading your own profile.');
-    const workouts = await collectProfileWorkouts(page, recorder, { now, timeZone });
-    return workoutReport(workouts, {
+    await waitUntil(recorder, () => !!recorder.state.account, 'Could not verify the signed-in Hevy account.');
+    const plan = hevyRefreshPlan(previousReport, {
+      now, timeZone, fullRefresh, weightUnit: recorder.state.preferences.weight_unit,
+    });
+    if (plan.previous && plan.previous.username !== recorder.state.account.username) {
+      throw new Error('The cached Hevy report belongs to a different account; previous data was preserved.');
+    }
+    console.log(`Hevy: ${plan.mode} refresh from ${plan.start}.`);
+    const workouts = await collectProfileWorkouts(page, recorder, { now, timeZone, refreshFrom: plan.start });
+    return mergeHevyWorkouts(workouts, {
+      plan,
+      completeHistory: recorder.state.totalCount !== null && recorder.state.workouts.size >= recorder.state.totalCount,
       account: recorder.state.account, preferences: recorder.state.preferences, now, timeZone,
     });
   } finally {

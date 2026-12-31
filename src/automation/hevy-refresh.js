@@ -1,4 +1,9 @@
+import { validateHevyReport } from '../../scrapers/hevy/workout-data.mjs';
+
+export { validateHevyReport } from '../../scrapers/hevy/workout-data.mjs';
+
 export const HEVY_SNAPSHOT_KEY = 'hevy/latest-workouts.json';
+export const HEVY_STAGING_KEY = 'hevy/.refresh/latest-workouts.json';
 
 export function nightlyHevyRun(scheduledTime) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
@@ -20,19 +25,20 @@ export function frontendDeployHook(value) {
   return url.href;
 }
 
-export function validateHevyReport(report) {
-  if (!report || !Array.isArray(report.workouts) || report.count !== report.workouts.length
-    || !Number.isFinite(Date.parse(report.scrapedAt))) {
-    throw new Error('The Hevy scrape did not produce a complete workout report.');
-  }
-}
 
-export async function publishHevyReport(bucket, report) {
+export async function publishHevyReport(bucket, report, { expectedEtag } = {}) {
   validateHevyReport(report);
   const current = await bucket.get(HEVY_SNAPSHOT_KEY);
+  let previous = null;
   if (current) {
-    const previous = await current.json();
-    if (Date.parse(previous.scrapedAt) > Date.parse(report.scrapedAt)) return { published: false };
+    try { previous = await current.json(); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+    if (Date.parse(previous?.scrapedAt) > Date.parse(report.scrapedAt)) return { published: false };
+  }
+  if (expectedEtag !== undefined && current?.etag !== expectedEtag) {
+    // A retry after a successful write is safe, but never replace history
+    // assembled against an outdated baseline over a different newer upload.
+    if (JSON.stringify(previous) === JSON.stringify(report)) return { published: true };
+    return { published: false, reason: 'The saved Hevy data changed during this incremental scrape.' };
   }
   const result = await bucket.put(HEVY_SNAPSHOT_KEY, JSON.stringify(report, null, 2) + '\n', {
     httpMetadata: { contentType: 'application/json', cacheControl: 'no-store' },
@@ -61,30 +67,60 @@ export async function triggerFrontendBuild(hook, fetchImpl = fetch) {
   return { buildRequested: true };
 }
 
-export async function refreshHevy({ env, step, scrape, now, fetchImpl = fetch }) {
+export async function refreshHevy({ env, step, scrape, now, fullRefresh = false, fetchImpl = fetch }) {
   const hook = frontendDeployHook(env.FRONTEND_DEPLOY_HOOK_URL);
   if (!env.HEVY_EMAIL || !env.HEVY_PASSWORD) throw new Error('Set the HEVY_EMAIL and HEVY_PASSWORD Worker secrets.');
   if (!env.STREVY_DATA) throw new Error('The STREVY_DATA R2 binding is missing.');
   const timeZone = env.HEVY_TIMEZONE || 'America/Toronto';
   new Intl.DateTimeFormat('en-CA', { timeZone }).format(now);
 
-  const report = await step.do('scrape-hevy', {
-    retries: { limit: 0, delay: '1 second', backoff: 'constant' }, timeout: '5 minutes',
+  const artifact = await step.do('scrape-hevy', {
+    retries: { limit: 0, delay: '1 second', backoff: 'constant' }, timeout: '15 minutes',
   }, async () => {
-    const result = await scrape({ email: env.HEVY_EMAIL, password: env.HEVY_PASSWORD, timeZone, now });
+    const baseline = await env.STREVY_DATA.get(HEVY_SNAPSHOT_KEY);
+    let previousReport = null;
+    if (baseline) {
+      try { previousReport = await baseline.json(); }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+    }
+    const result = await scrape({
+      email: env.HEVY_EMAIL, password: env.HEVY_PASSWORD, timeZone, now,
+      previousReport, fullRefresh,
+    });
     validateHevyReport(result);
-    return result;
+    // A six-month report can exceed Workflows' 1 MiB step result limit.
+    // Keep the complete report in R2 and persist only its reference in the step.
+    await env.STREVY_DATA.put(HEVY_STAGING_KEY, JSON.stringify(result), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-store' },
+    });
+    return {
+      key: HEVY_STAGING_KEY, count: result.count, scrapedAt: result.scrapedAt,
+      ...(result.sync?.mode === 'incremental' ? { expectedEtag: baseline?.etag ?? null } : {}),
+      sync: result.sync ?? null,
+    };
   });
 
-  const { published } = await step.do('publish-hevy-to-r2', {
+  const { published, reason } = await step.do('publish-hevy-to-r2', {
     retries: { limit: 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '1 minute',
-  }, () => publishHevyReport(env.STREVY_DATA, report));
+  }, async () => {
+    const stored = await env.STREVY_DATA.get(artifact.key);
+    if (!stored) throw new Error('The staged Hevy report is missing; the previous snapshot was preserved.');
+    const report = await stored.json();
+    if (report.scrapedAt !== artifact.scrapedAt || report.count !== artifact.count) {
+      throw new Error('The staged Hevy report changed; the previous snapshot was preserved.');
+    }
+    return publishHevyReport(env.STREVY_DATA, report, { expectedEtag: artifact.expectedEtag });
+  });
 
-  if (!published) return { published: false, buildRequested: false, reason: 'A newer snapshot is already stored.' };
+  await step.do('cleanup-hevy-staging', {
+    retries: { limit: 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '1 minute',
+  }, () => env.STREVY_DATA.delete(artifact.key));
+
+  if (!published) return { published: false, buildRequested: false, reason: reason || 'A newer snapshot is already stored.' };
   await step.do('rebuild-frontend', {
     retries: { limit: 3, delay: '30 seconds', backoff: 'exponential' }, timeout: '1 minute',
   }, () => triggerFrontendBuild(hook, fetchImpl));
-  return { published: true, buildRequested: true, count: report.count, scrapedAt: report.scrapedAt };
+  return { published: true, buildRequested: true, count: artifact.count, scrapedAt: artifact.scrapedAt, sync: artifact.sync };
 }
 
 export async function scheduleHevyRefresh(controller, env) {

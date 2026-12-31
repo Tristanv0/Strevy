@@ -1,7 +1,8 @@
 import puppeteer from 'puppeteer';
 import { loadEnvFile } from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
 import { scrapeHevyWorkouts } from './scrape-workouts.mjs';
 
 try {
@@ -14,6 +15,12 @@ for (const key of ['HEVY_EMAIL', 'HEVY_PASSWORD']) {
 }
 const timeZone = process.env.HEVY_TIMEZONE ?? 'America/Toronto';
 new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date());
+const { values } = parseArgs({ options: { full: { type: 'boolean', default: false } } });
+const directory = new URL('./output/', import.meta.url);
+const output = new URL('latest-workouts.json', directory);
+let previousReport = null;
+try { previousReport = JSON.parse(await readFile(output, 'utf8')); }
+catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
 
 const browser = await puppeteer.launch({
   ...(process.env.PUPPETEER_EXECUTABLE_PATH
@@ -26,14 +33,14 @@ try {
   page.setDefaultTimeout(30_000);
   page.setDefaultNavigationTimeout(60_000);
   const result = await scrapeHevyWorkouts(page, {
-    email: process.env.HEVY_EMAIL, password: process.env.HEVY_PASSWORD, timeZone,
+    email: process.env.HEVY_EMAIL, password: process.env.HEVY_PASSWORD, timeZone, previousReport,
+    fullRefresh: values.full || process.env.HEVY_FULL_REFRESH === 'true',
   });
-  const directory = new URL('./output/', import.meta.url);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = new URL('latest-workouts.json.tmp', directory);
-  const output = new URL('latest-workouts.json', directory);
   await writeFile(temporary, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
   await rename(temporary, output);
+  console.log(`Hevy: ${result.sync.mode}; refreshed ${result.sync.fetchedCount}, retained ${result.sync.retainedCount}.`);
   console.table(result.workouts.map(workout => ({
     Date: workout.date, Time: workout.time ?? '', Workout: workout.title ?? '',
     Detail: workout.detailLevel === 'full' ? 'Full' : 'Title/date/time',

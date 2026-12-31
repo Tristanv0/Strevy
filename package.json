@@ -15,6 +15,7 @@
     "upload:r2": "node scripts/upload-r2.mjs",
     "scrape:strava": "node scrapers/strava/scrape-strava.mjs",
     "scrape:hevy": "node scrapers/hevy/scrape-hevy.mjs",
+    "test:hevy": "node --test scrapers/hevy/*.test.mjs src/automation/hevy-refresh.test.js",
     "summarize:badminton": "node scripts/summarize-badminton.mjs",
     "seed:badminton": "node scripts/seed-badminton-sync.mjs",
     "test:badminton": "node --test src/lib/badminton*.test.js",

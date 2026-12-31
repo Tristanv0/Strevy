@@ -18,7 +18,7 @@ Available endpoints:
 - `GET /health` returns `{ "status": "ok" }`. This checks that the API is responding, not whether a scrape succeeded.
 - `GET /api/runs` returns the latest saved `latest-runs.json` snapshot, with a `url` added to each stored image entry. It reads the snapshot from local disk or R2 on every request, so updated data is available without restarting the server. It returns HTTP 503 if no snapshot exists yet.
 - `GET /api/runs/media/<activity-id>/route.png` serves the transparent route-only image; `map.png` in the same folder serves the route with Strava's map background. Existing local photo files can also be served from this media folder. Missing files return a JSON 404 response; directory listings are disabled.
-- `GET /api/workouts` returns the complete saved Hevy report from `scrapers/hevy/output/latest-workouts.json` locally or `hevy/latest-workouts.json` in R2. It includes the latest five full workouts and current-month title/date/time summaries. The endpoint reads the file on every request, uses `Cache-Control: no-store`, and returns HTTP 503 when no snapshot exists yet.
+- `GET /api/workouts` returns the complete saved Hevy report from `scrapers/hevy/output/latest-workouts.json` locally or `hevy/latest-workouts.json` in R2. It includes every workout in the rolling past six months, all in full detail. The endpoint reads the file on every request, uses `Cache-Control: no-store`, and returns HTTP 503 when no snapshot exists yet.
 - `GET /api/badminton` returns daily Shuttls summaries for the last six calendar months. It returns HTTP 503 until a summary is saved.
 - `GET /api/shuttls` returns the new Shuttls cached stats from `shuttls/latest-stats.json` in R2, including `fetchedAt` and the provider response under `data`. It reads R2 on every request and never calls the provider. It returns HTTP 503 until a successful refresh creates the snapshot. Locally it reads `imports/shuttls/output/latest-stats.json` instead.
 - Unrecognized endpoints return a JSON 404 response.
@@ -107,7 +107,7 @@ wrangler.jsonc       Worker, domain, CORS origins, and R2 binding
 scrapers/
   strava/            Puppeteer scraper and helpers
     output/          Saved JSON and generated route images (gitignored)
-  hevy/              Latest five full workouts and current-month summaries
+  hevy/              Full workout history for the rolling past six months
     output/          latest-workouts.json (gitignored)
 package.json         Shared dependencies and commands
 ```
@@ -207,24 +207,43 @@ own profile's workout responses while scrolling its history. It verifies the
 signed-in account against every workout owner and ignores the social feed.
 No Hevy Pro API key is needed.
 
-The export always includes the latest five workouts, even when they fall in a
-previous month. Additional summaries cover only the current calendar month,
-from the first day at local midnight through the time the scrape starts.
-`period.start` and `period.end` record that summary window as UTC timestamps;
-the five full workouts can fall before `period.start`. Dates, summary times,
-and the month boundary use `America/Toronto` by default; set `HEVY_TIMEZONE`
-to another IANA timezone if needed.
+The saved export retains **all workouts from the past six calendar months, fully detailed**.
+The cutoff is local midnight on the date six months before the scrape starts;
+month-end dates clamp to the last valid day (August 31 → February 28/29).
+`period.start` and `period.end` record that window as UTC timestamps. Workouts
+older than the cutoff are excluded, even when fewer than five remain. Dates and
+the cutoff use `America/Toronto` by default; set `HEVY_TIMEZONE` to another IANA
+timezone if needed.
 
-Results are saved to `scrapers/hevy/output/latest-workouts.json`, newest first:
+Normal runs use an **incremental refresh**. The local command reads its previous
+`latest-workouts.json`; the cloud workflow reads the current R2 snapshot. Both
+start at local midnight on the day before that report's `scrapedAt`. For example,
+a December 31 run after a December 30 scrape reloads December 29 onward. A missed
+week reloads the whole gap rather than only yesterday. Pagination stops once that
+boundary is covered; the final page may also contain a few older workouts.
 
-- The latest five workouts **across your history** contain exercises and every
-  set, including warmups, reps, weight, RPE, duration/distance when recorded,
-  superset IDs, notes, start/end times, total duration, volume, personal and
-  yearly records, and average BPM when available. Calories are included when
-  recorded. Missing metrics stay `null`; no heart rate is guessed.
-- Remaining workouts **in the current calendar month** contain `title`, `date`
-  (`YYYY-MM-DD`) and `time` (`HH:mm:ss`, 24-hour local start time). Workouts
-  already included in the latest five are not duplicated as summaries.
+Fresh records replace cached records by workout ID. The refreshed window is
+reconciled so recent deletions disappear, older cached records remain, and
+records older than six months are pruned. `sync` records the mode, refreshed
+boundary, previous scrape time, and refreshed/retained counts. The complete
+merged report replaces the saved JSON atomically; R2 is not an append-only file.
+A missing, legacy, stale or incompatible cache triggers a full six-month scrape.
+
+Changes or backdated additions older than the overlap are not discovered by an
+incremental run. Use a full refresh periodically or after editing old workouts:
+
+```sh
+npm run scrape:hevy -- --full                 # Rebuild the local six-month export
+npm run refresh:hevy -- '{"fullRefresh":true}' # Rebuild the cloud R2 snapshot
+```
+
+Results replace `scrapers/hevy/output/latest-workouts.json`, newest first.
+Every workout contains exercises and every set, including warmups, reps, weight,
+RPE, duration/distance when recorded, superset IDs, notes, start/end times,
+total duration, volume, personal and yearly records, and average BPM and calories
+when recorded. Missing metrics stay `null`; no heart rate is guessed.
+`detailedCount` equals `count`, and `summaryCount` is always zero. There are no
+lightweight title/date/time-only records.
 
 Exercises retain their sequence from Hevy's workout response, with an explicit
 `order` field starting at 1. Exercise `priority` does not determine the exported
@@ -235,11 +254,16 @@ attached to that workout, or `photos: []` when none are available. The scraper
 reads Hevy's `media` images and `image_urls`, removes duplicate URLs, and excludes
 profile pictures and videos. Images remain remote URLs; they are not downloaded
 to disk or R2. These URLs are included in `/api/workouts` after uploading the
-updated JSON and may change or expire. Summary workouts have no `photos` field.
+updated JSON and may change or expire.
 
-For example, on October 2 the full workouts can extend into September, with
-extra summaries only for October 1–2. With one workout each day October 1–7,
-an October 8 scrape exports October 3–7 in full and October 1–2 as summaries.
+On December 30, for example, the report includes workouts from June 30 local
+midnight through the scrape start time on December 30, all in full detail.
+Run `npm run test:hevy` to check cutoff boundaries, historical detail and safe R2
+replacement without logging into Hevy. The existing daily 23:59 Toronto workflow
+uses the same incremental exporter, atomically replaces only `hevy/latest-workouts.json`, and
+then requests a frontend rebuild. Failed or incomplete scrapes preserve the last
+good snapshot. The temporary cloud report uses one staging object to keep large
+reports out of workflow step return values; successful refreshes remove it.
 
 Weights and volume include canonical kilograms and converted display values
 using your Hevy unit preference. Display duration rounds to the nearest minute,

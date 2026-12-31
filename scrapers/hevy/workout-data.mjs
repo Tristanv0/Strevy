@@ -10,28 +10,40 @@ export function timestamp(value) {
   return time;
 }
 
-export function calendarMonthWindow(now = new Date(), timeZone = 'America/Toronto') {
-  const end = new Date(now);
-  if (!Number.isFinite(end.getTime())) throw new Error('Invalid scrape date.');
-  const formatter = new Intl.DateTimeFormat('en-CA', {
+function localDate(value, timeZone) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
-  });
-  const localDate = time => {
-    const parts = Object.fromEntries(formatter.formatToParts(time).map(part => [part.type, part.value]));
-    return `${parts.year}-${parts.month}-${parts.day}`;
-  };
-  const firstDay = `${localDate(end).slice(0, 7)}-01`;
-  const midnightUtc = Date.parse(`${firstDay}T00:00:00.000Z`);
-  // Find the first instant of the local month, including zones with a DST
-  // transition at midnight. The calendar boundary need not be midnight UTC.
+  }).formatToParts(new Date(value)).map(part => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function localMidnight(date, timeZone) {
+  const midnightUtc = Date.parse(`${date}T00:00:00.000Z`);
+  // Binary search also handles daylight-saving transitions at midnight.
   let before = midnightUtc - 36 * 60 * 60 * 1000;
   let start = midnightUtc + 36 * 60 * 60 * 1000;
   while (start - before > 1) {
     const middle = Math.floor((before + start) / 2);
-    if (localDate(middle) < firstDay) before = middle;
+    if (localDate(middle, timeZone) < date) before = middle;
     else start = middle;
   }
-  return { start: new Date(start).toISOString(), end: end.toISOString() };
+  return new Date(start).toISOString();
+}
+
+export function workoutHistoryWindow(now = new Date(), timeZone = 'America/Toronto') {
+  const end = new Date(now);
+  if (!Number.isFinite(end.getTime())) throw new Error('Invalid scrape date.');
+  const [year, month, day] = localDate(end, timeZone).split('-').map(Number);
+  const targetMonth = new Date(Date.UTC(year, month - 1 - 6, 1));
+  const lastDay = new Date(Date.UTC(targetMonth.getUTCFullYear(), targetMonth.getUTCMonth() + 1, 0)).getUTCDate();
+  const firstDay = `${targetMonth.getUTCFullYear()}-${String(targetMonth.getUTCMonth() + 1).padStart(2, '0')}-${String(Math.min(day, lastDay)).padStart(2, '0')}`;
+  return { start: localMidnight(firstDay, timeZone), end: end.toISOString() };
+}
+
+export function workoutOverlapStart(scrapedAt, timeZone = 'America/Toronto') {
+  const date = new Date(`${localDate(scrapedAt, timeZone)}T12:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() - 1);
+  return localMidnight(date.toISOString().slice(0, 10), timeZone);
 }
 
 export function assertOwnWorkout(workout, account) {
@@ -47,12 +59,6 @@ export function assertOwnWorkout(workout, account) {
 function workoutDate(workout, timeZone) {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
     .format(new Date(timestamp(workout.start_time)));
-}
-
-function workoutTime(workout, timeZone) {
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
-  }).format(new Date(timestamp(workout.start_time)));
 }
 
 function records(values) {
@@ -145,24 +151,44 @@ export function fullWorkout(workout, { timeZone = 'America/Toronto', weightUnit 
 }
 
 export function workoutReport(workouts, { account, preferences = {}, now = new Date(), timeZone = 'America/Toronto' }) {
-  const period = calendarMonthWindow(now, timeZone);
+  const period = workoutHistoryWindow(now, timeZone);
   const unique = new Map();
   for (const workout of workouts) {
     assertOwnWorkout(workout, account);
     const started = timestamp(workout.start_time);
-    if (started <= Date.parse(period.end)) unique.set(workout.id, workout);
+    if (started >= Date.parse(period.start) && started <= Date.parse(period.end)) unique.set(workout.id, workout);
   }
   const ordered = [...unique.values()].sort((a, b) => timestamp(b.start_time) - timestamp(a.start_time));
-  // The five newest workouts may precede this month; only extra summaries
-  // are restricted to the current calendar month.
-  const selected = ordered.filter((workout, index) => index < 5 || timestamp(workout.start_time) >= Date.parse(period.start));
-  const fullCount = Math.min(5, selected.length);
   return {
     username: account.username, scrapedAt: new Date(now).toISOString(),
     source: 'https://hevy.com/profile', period: { ...period, timeZone },
-    count: selected.length, detailedCount: fullCount, summaryCount: selected.length - fullCount,
-    workouts: selected.map((workout, index) => index < fullCount
-      ? fullWorkout(workout, { timeZone, weightUnit: preferences.weight_unit })
-      : { title: workout.name, date: workoutDate(workout, timeZone), time: workoutTime(workout, timeZone) }),
+    count: ordered.length, detailedCount: ordered.length, summaryCount: 0,
+    workouts: ordered.map(workout => fullWorkout(workout, { timeZone, weightUnit: preferences.weight_unit })),
   };
+}
+
+export function validateHevyReport(report) {
+  if (!report || typeof report.username !== 'string' || !report.username || !Array.isArray(report.workouts) || report.count !== report.workouts.length
+    || report.detailedCount !== report.count || report.summaryCount !== 0
+    || !Number.isFinite(Date.parse(report.scrapedAt)) || !report.period?.timeZone) {
+    throw new Error('The Hevy scrape did not produce a complete workout report.');
+  }
+  const period = workoutHistoryWindow(new Date(report.scrapedAt), report.period.timeZone);
+  if (period.start !== report.period.start || period.end !== report.period.end) {
+    throw new Error('The Hevy scrape did not cover the six-month window.');
+  }
+  const ids = new Set();
+  let previous = Infinity;
+  for (const workout of report.workouts) {
+    const started = Date.parse(workout.startTime);
+    if (workout.detailLevel !== 'full' || !workout.id || ids.has(workout.id)
+      || !Number.isFinite(started) || started < Date.parse(period.start)
+      || started > Date.parse(period.end) || started > previous
+      || !Array.isArray(workout.exercises)
+      || workout.exercises.some(exercise => !Array.isArray(exercise.sets))) {
+      throw new Error('The Hevy report contains incomplete or out-of-window workouts.');
+    }
+    ids.add(workout.id);
+    previous = started;
+  }
 }

@@ -6,7 +6,7 @@ import { refreshHevy } from './hevy-refresh.js';
 export class HevyRefreshWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
     return refreshHevy({
-      env: this.env, step, now: new Date(event.timestamp),
+      env: this.env, step, now: new Date(event.timestamp), fullRefresh: event.payload?.fullRefresh === true,
       scrape: async options => {
         const browser = await puppeteer.launch(this.env.HEVY_BROWSER);
         let deadline;
@@ -19,7 +19,7 @@ export class HevyRefreshWorkflow extends WorkflowEntrypoint {
             return scrapeHevyWorkouts(page, options);
           })();
           return await Promise.race([task, new Promise((_, reject) => {
-            deadline = setTimeout(() => reject(new Error('Hevy scraping exceeded four minutes.')), 240_000);
+            deadline = setTimeout(() => reject(new Error('Hevy scraping exceeded fourteen minutes.')), 840_000);
           })]);
         } catch {
           // Browser exceptions may include authenticated URLs or page contents.

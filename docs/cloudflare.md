@@ -219,9 +219,20 @@ running the scraper twice. This is Toronto local time, not fixed UTC−5 year-ro
 The workflow runs these steps in order:
 
 1. Launch Cloudflare Browser Run, log into Hevy, and run the existing own-profile
-   scraper. The latest five workouts retain full detail; additional workouts are
-   current-month title/date/time summaries. Exercise order and photo URLs use the
-   same exporter as the local command.
+   scraper. Every workout in the rolling past six calendar months retains full
+   detail, including exercises, sets, records and photo URLs. The cutoff is local
+   midnight six months before the scrape starts, with month-end dates clamped.
+   On ordinary runs the scraper loads the existing R2 report, refreshes from
+   the day before its last scrape (Toronto local midnight), merges by workout
+   ID, reconciles that recent window and prunes history older than six months.
+   This avoids reloading all historical pages every day. Missing or incompatible
+   history bootstraps a full scrape. To catch edits/backdated additions before
+   the overlap, run `npm run refresh:hevy -- '{"fullRefresh":true}'` periodically.
+   A concurrent R2 change prevents an incremental job from overwriting a baseline
+   it did not read.
+   A single temporary R2 object holds the larger report between workflow steps;
+   it is removed after publishing. The scrape has a fourteen-minute deadline
+   inside its fifteen-minute workflow step.
 2. Atomically replace `hevy/latest-workouts.json` through the R2 binding. There is
    no bucket wipe or interval where the report is missing. Images stay remote
    URLs in the JSON. Other keys, including the complete `strava/` prefix, are left
