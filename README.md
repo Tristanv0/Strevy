@@ -20,6 +20,7 @@ Available endpoints:
 - `GET /api/runs/media/<activity-id>/route.png` serves the transparent route-only image; `map.png` in the same folder serves the route with Strava's map background. Existing local photo files can also be served from this media folder. Missing files return a JSON 404 response; directory listings are disabled.
 - `GET /api/workouts` returns the complete saved Hevy report from `scrapers/hevy/output/latest-workouts.json` locally or `hevy/latest-workouts.json` in R2. It includes the latest five full workouts and current-month title/date/time summaries. The endpoint reads the file on every request, uses `Cache-Control: no-store`, and returns HTTP 503 when no snapshot exists yet.
 - `GET /api/badminton` returns daily Shuttls summaries for the last six calendar months. It returns HTTP 503 until a summary is saved.
+- `GET /api/shuttls` returns the new Shuttls cached stats from `shuttls/latest-stats.json` in R2, including `fetchedAt` and the provider response under `data`. It reads R2 on every request and never calls the provider. It returns HTTP 503 until a successful refresh creates the snapshot. Locally it reads `imports/shuttls/output/latest-stats.json` instead.
 - Unrecognized endpoints return a JSON 404 response.
 
 Optionally set `PORT` and `HOST` in the root `.env` or environment. For a deployment that needs to accept connections on all interfaces, set `HOST=0.0.0.0` and use the port provided by your host.
@@ -150,6 +151,12 @@ the stored R2 object, even on nights with no new data. For manual uploads,
 refresh the local match export with the full available history before rebuilding.
 
 ## Sync Shuttls from your iPhone
+
+For the new private Shuttls stats endpoint, see [scheduled Shuttls retrieval](docs/shuttls-sync.md).
+That independent job caches a successful response in R2 at most once per 92 hours
+and preserves it on HTTP 429. Deploy it and configure `SHUTTLS_STATS_API_TOKEN`
+to activate it. The existing website summary below continues using Apple Health
+until the provider response is mapped to the public badminton format.
 
 The [Apple Health sync setup](docs/apple-health-sync.md) explains how to configure
 Health Data Export, import the historical baseline once, and enable authenticated

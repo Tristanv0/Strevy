@@ -24,6 +24,12 @@
 			"name": "strevy-hevy-refresh",
 			"class_name": "HevyRefreshWorkflow",
 			"concurrency": { "limit": 1 }
+		},
+		{
+			"binding": "SHUTTLS_REFRESH",
+			"name": "strevy-shuttls-refresh",
+			"class_name": "ShuttlsRefreshWorkflow",
+			"concurrency": { "limit": 1 }
 		}
 	],
 	"triggers": { "crons": ["59 3,4 * * *"] },

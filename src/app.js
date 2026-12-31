@@ -5,8 +5,9 @@ import createRunsRouter from './routes/runs.js';
 import createWorkoutsRouter from './routes/workouts.js';
 import createBadmintonRouter from './routes/badminton.js';
 import createAppleHealthRouter from './routes/apple-health.js';
+import createShuttlsRouter from './routes/shuttls.js';
 
-export default function createApp({ runsStore, workoutsStore, badmintonStore, appleHealthSyncToken, allowedOrigins = '' }) {
+export default function createApp({ runsStore, workoutsStore, badmintonStore, shuttlsStore, appleHealthSyncToken, allowedOrigins = '' }) {
   const app = express();
 
   app.disable('x-powered-by');
@@ -25,6 +26,7 @@ export default function createApp({ runsStore, workoutsStore, badmintonStore, ap
   app.use('/api/runs', createRunsRouter(runsStore));
   app.use('/api/workouts', createWorkoutsRouter(workoutsStore));
   app.use('/api/badminton', createBadmintonRouter(badmintonStore));
+  app.use('/api/shuttls', createShuttlsRouter(shuttlsStore));
 
   app.use((req, res) => {
     res.status(404).json({ error: 'Endpoint not found' });

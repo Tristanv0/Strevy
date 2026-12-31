@@ -20,6 +20,8 @@
     "test:badminton": "node --test src/lib/badminton*.test.js",
     "secrets:hevy": "node scripts/configure-hevy-secrets.mjs",
     "refresh:hevy": "wrangler workflows trigger strevy-hevy-refresh",
+    "refresh:shuttls": "wrangler workflows trigger strevy-shuttls-refresh",
+    "test:shuttls": "node --test src/automation/shuttls-refresh.test.js",
     "test:automation": "node --test src/automation/hevy-refresh.test.js"
   },
   "dependencies": {

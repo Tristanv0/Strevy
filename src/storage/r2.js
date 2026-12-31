@@ -77,6 +77,16 @@ export function createR2WorkoutsStore(bucket) {
   };
 }
 
+export function createR2ShuttlsStore(bucket) {
+  if (!bucket) throw new Error('The STREVY_DATA R2 binding is missing.');
+  return {
+    async readSnapshot() {
+      const object = await bucket.get('shuttls/latest-stats.json');
+      return object ? object.json() : null;
+    },
+  };
+}
+
 export function createR2RunsStore(bucket) {
   if (!bucket) throw new Error('The STREVY_DATA R2 binding is missing.');
   return {
